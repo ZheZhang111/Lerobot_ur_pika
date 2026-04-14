@@ -14,7 +14,9 @@ from safetensors import safe_open
 from transformers.modeling_rope_utils import ROPE_INIT_FUNCTIONS
 
 from lerobot.configs.policies import PreTrainedConfig
+from lerobot.datasets.feature_utils import dataset_to_policy_features
 from lerobot.policies.pi0.modeling_pi0 import PI0Policy
+from lerobot.utils.constants import ACTION, OBS_STATE
 
 REQUIRED_POLICY_FILES = (
     "config.json",
@@ -80,6 +82,38 @@ def resolve_policy_dtype(device: torch.device, requested_dtype: str | None) -> s
     return "bfloat16" if device.type == "cuda" else "float32"
 
 
+def align_pi0_state_action_features(
+    policy: PI0Policy,
+    ds_features: dict[str, dict],
+) -> dict[str, tuple[int | None, int]]:
+    """Align PI0 config state/action dims to the real dataset or robot schema.
+
+    PI0 keeps `max_state_dim`/`max_action_dim` at 32 internally for padding, but the
+    saved config still needs the true environment dimensions so that processors and
+    inference output slicing stay consistent with dataset stats.
+    """
+    runtime_features = dataset_to_policy_features(ds_features)
+    changes: dict[str, tuple[int | None, int]] = {}
+
+    if OBS_STATE in runtime_features:
+        input_features = dict(policy.config.input_features or {})
+        previous_dim = input_features.get(OBS_STATE).shape[0] if OBS_STATE in input_features else None
+        input_features[OBS_STATE] = runtime_features[OBS_STATE]
+        policy.config.input_features = input_features
+        changes[OBS_STATE] = (previous_dim, runtime_features[OBS_STATE].shape[0])
+
+    if ACTION in runtime_features:
+        output_features = dict(policy.config.output_features or {})
+        previous_dim = output_features.get(ACTION).shape[0] if ACTION in output_features else None
+        output_features[ACTION] = runtime_features[ACTION]
+        policy.config.output_features = output_features
+        if ACTION in ds_features and "names" in ds_features[ACTION]:
+            policy.config.action_feature_names = list(ds_features[ACTION]["names"])
+        changes[ACTION] = (previous_dim, runtime_features[ACTION].shape[0])
+
+    return changes
+
+
 def resolve_paligemma_tokenizer_path(
     ckpt_dir: Path,
     tokenizer_path: str | Path | None = None,
@@ -142,12 +176,20 @@ def resolve_paligemma_tokenizer_path(
     return local_tokenizer_dir
 
 
-def load_pi0_policy_config(model_path: Path, device: torch.device, dtype: str) -> PreTrainedConfig:
+def load_pi0_policy_config(
+    model_path: Path,
+    device: torch.device,
+    dtype: str,
+    extra_cli_overrides: list[str] | None = None,
+) -> PreTrainedConfig:
     print(f"Loading PI0 config from {model_path}", flush=True)
+    cli_overrides = [f"--device={device}", f"--dtype={dtype}"]
+    if extra_cli_overrides:
+        cli_overrides.extend(extra_cli_overrides)
     return PreTrainedConfig.from_pretrained(
         model_path,
         local_files_only=True,
-        cli_overrides=[f"--device={device}", f"--dtype={dtype}"],
+        cli_overrides=cli_overrides,
     )
 
 
@@ -218,8 +260,14 @@ def load_pi0_policy_low_mem(
     device: torch.device,
     dtype: str,
     progress_interval: int = 50,
+    extra_cli_overrides: list[str] | None = None,
 ) -> PI0Policy:
-    policy_config = load_pi0_policy_config(model_path, device, dtype)
+    policy_config = load_pi0_policy_config(
+        model_path,
+        device,
+        dtype,
+        extra_cli_overrides=extra_cli_overrides,
+    )
     meta_config = copy.deepcopy(policy_config)
     meta_config.device = "meta"
 

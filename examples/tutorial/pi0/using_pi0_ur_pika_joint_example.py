@@ -18,6 +18,7 @@ import cv2  # 导入 OpenCV，用于前台显示夹爪相机画面。
 import numpy as np  # 导入 NumPy，用于处理相机图像数组。
 import torch  # 导入 PyTorch，用于设备、推理和张量计算。
 
+from checkpoint_utils import align_pi0_state_action_features  # 导入把 PI0 的 state/action 维度对齐到真实机器人 schema 的辅助函数。
 from checkpoint_utils import load_pi0_policy_low_mem  # 导入低峰值 PI0 加载器，避免默认加载路径的内存峰值过高。
 from checkpoint_utils import resolve_model_checkpoint  # 导入 ckpt 解析函数，负责下载或定位本地模型目录。
 from checkpoint_utils import resolve_paligemma_tokenizer_path  # 导入 PaliGemma tokenizer 解析函数，优先走本地目录。
@@ -34,12 +35,12 @@ JOINT_KEYS = tuple(f"joint_{index}.pos" for index in range(1, 7))  # 定义 6 �
 GRIPPER_KEY = "gripper.pos"  # 定义夹爪状态/动作键名。
 
 INIT_JOINT_TARGET_RAD = {  # 定义启动前需要到达的固定关节初始化姿态，单位是弧度。
-    "joint_1.pos": 0.010472,  # 基座关节目标值。
-    "joint_2.pos": -2.733186,  # 肩部关节目标值。
-    "joint_3.pos": 1.233948,  # 肘部关节目标值。
-    "joint_4.pos": -2.892011,  # 手腕 1 关节目标值。
-    "joint_5.pos": 1.371829,  # 手腕 2 关节目标值。
-    "joint_6.pos": -0.034907,  # 手腕 3 关节目标值。
+    "joint_1.pos": -0.139626,  # 基座关节目标值。
+    "joint_2.pos": -1.651605,  # 肩部关节目标值。
+    "joint_3.pos": -1.500110,  # 肘部关节目标值。
+    "joint_4.pos": -1.283864,  # 手腕 1 关节目标值。
+    "joint_5.pos": 1.481785,  # 手腕 2 关节目标值。
+    "joint_6.pos": -3.105639,  # 手腕 3 关节目标值。
 }  # 完成初始化关节目标字典定义。
 
 INIT_COMMAND_PERIOD_S = 0.5  # 初始化阶段重复下发目标动作的周期，单位秒。
@@ -61,12 +62,12 @@ def parse_args() -> argparse.Namespace:  # 定义命令行参数解析函数。
     parser.add_argument("--model-id", default="lerobot/pi0_base")  # 指定模型来源，可以是 Hugging Face repo id 或本地目录。
     parser.add_argument("--ckpt-dir", type=Path, default=PROJECT_ROOT / "ckpt" / "pi0_base")  # 指定模型下载和本地读取目录。
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")  # 指定推理设备，默认优先使用 CUDA。
-    parser.add_argument("--dtype", choices=("float32", "bfloat16"), default="float32")  # 指定 policy 权重加载精度，不传则按设备自动推断。
+    parser.add_argument("--dtype", choices=("float32", "bfloat16"), default="bfloat16")  # 指定 policy 权重加载精度，不传则按设备自动推断。
     parser.add_argument("--robot-ip", default="192.168.1.15")  # 指定 UR 控制器 IP 地址。
     parser.add_argument("--gripper-port", default="/dev/ttyUSB0")  # 指定 Pika 夹爪串口；不传则允许运行时自动解析。
     parser.add_argument("--tokenizer-path", default=PROJECT_ROOT / "ckpt" /"paligemma_tokenizer")  # 指定本地 tokenizer 目录；不传则优先从 ckpt 子目录解析。
-    parser.add_argument("--task", default="grasp")  # 指定传给 PI0 的文本任务描述。
-    parser.add_argument("--steps", type=int, default=10)  # 指定主循环执行多少步。
+    parser.add_argument("--task", default="pick object and place")  # 指定传给 PI0 的文本任务描述。
+    parser.add_argument("--steps", type=int, default=500)  # 指定主循环执行多少步。
     parser.add_argument(  # 开始添加校准目录参数。
         "--calibration-dir",  # 指定参数名。
         type=Path,  # 把命令行值解析成 Path。
@@ -84,6 +85,16 @@ def print_named_values(  # 定义按固定顺序打印具名字典的辅助函�
     ordered_keys = keys if keys is not None else values.keys()  # 如果调用方给了顺序就按给定顺序，否则按字典顺序输出。
     for key in ordered_keys:  # 逐个遍历要打印的键名。
         print(f"  {key}: {float(values[key]):.6f}", flush=True)  # 打印每个键对应的浮点值，并格式化到 6 位小数。
+
+
+def print_feature_alignment(changes: dict[str, tuple[int | None, int]]) -> None:  # 定义打印 PI0 state/action 维度纠正结果的辅助函数。
+    updated = [f"{key}: {old} -> {new}" for key, (old, new) in changes.items() if old != new]  # 只保留真正发生变化的条目。
+    if not updated:  # 如果当前 checkpoint 的维度本来就和机器人 schema 一致。
+        return  # 直接跳过，不额外打印噪声日志。
+
+    print("Aligned PI0 state/action feature dims to robot schema:", flush=True)  # 说明下面的日志是为了修正坏 checkpoint 元数据。
+    for line in updated:  # 按行打印各个被纠正的 feature 维度。
+        print(f"  {line}", flush=True)  # 把旧维度和新维度一起打印出来，便于排查。
 
 
 def print_state_transition(  # 定义打印“当前状态 / 模型预测 / 机器人实际执行”三组信息的辅助函数。
@@ -221,15 +232,6 @@ def main() -> int:  # 定义脚本主函数，并约定返回整数退出码。
     policy = load_pi0_policy_low_mem(model_path, device, policy_dtype)  # 在连接硬件之前，用低峰值方式把 PI0 加载到目标设备。
     policy.reset()  # 显式重置 policy 的内部 action queue，确保本次 rollout 从干净状态开始。
 
-    preprocess, postprocess = make_pre_post_processors(  # 根据当前 policy 配置构造预处理和后处理流水线。
-        policy.config,  # 使用刚刚加载出来的 policy 配置。
-        str(model_path),  # 告诉处理器配置文件也从同一个本地模型目录读取。
-        preprocessor_overrides={  # 开始覆盖预处理流水线里的局部参数。
-            "device_processor": {"device": str(device)},  # 把预处理里的设备搬运目标改成当前推理设备。
-            "tokenizer_processor": {"tokenizer_name": str(tokenizer_path)},  # 把 tokenizer 从 gated 远端 repo 改成本地目录。
-        },  # 完成预处理覆盖参数构造。
-    )  # 完成处理器流水线构造。
-
     robot = URPika(  # 开始构造 UR+Pika 机器人对象。
         URPikaConfig(  # 构造机器人配置。
             robot_ip=args.robot_ip,  # 写入 UR 控制器 IP。
@@ -239,7 +241,29 @@ def main() -> int:  # 定义脚本主函数，并约定返回整数退出码。
         )  # 完成机器人配置对象构造。
     )  # 完成机器人对象实例化。
 
+    action_features = hw_to_dataset_features(robot.action_features, "action")  # 把机器人动作 schema 转成 LeRobot dataset action schema。
+    obs_features = hw_to_dataset_features(robot.observation_features, "observation", use_video=False)  # 把机器人观测 schema 转成 LeRobot dataset observation schema。
+    dataset_features = {**action_features, **obs_features}  # 合并动作和观测 schema，形成完整 dataset feature 描述。
+    print_feature_alignment(align_pi0_state_action_features(policy, dataset_features))  # 用真实机器人 state/action 维度修正坏 checkpoint 的 32 维元数据。
+
     camera_key = next(iter(robot.cameras))  # 读取机器人配置中的唯一相机 key，当前默认应为 right_wrist_0_rgb。
+
+    preprocess, postprocess = make_pre_post_processors(  # 根据修正后的 policy 配置构造预处理和后处理流水线。
+        policy.config,  # 使用已经按真实机器人 schema 修正过的 policy 配置。
+        str(model_path),  # 告诉处理器配置文件也从同一个本地模型目录读取。
+        preprocessor_overrides={  # 覆盖预处理流水线里与本机运行环境相关的配置。
+            "device_processor": {"device": str(device)},  # 把预处理里的设备搬运目标改成当前推理设备。
+            "tokenizer_processor": {"tokenizer_name": str(tokenizer_path)},  # 把 tokenizer 从 gated 远端 repo 改成本地目录。
+            "normalizer_processor": {  # 用修正后的 feature 形状覆盖保存时写坏的 32 维 schema。
+                "features": {**policy.config.input_features, **policy.config.output_features},  # 保留图像槽位，同时把 state/action 改回真实维度。
+            },
+        },  # 完成预处理覆盖参数构造。
+        postprocessor_overrides={  # 覆盖后处理流水线里与动作维度有关的配置。
+            "unnormalizer_processor": {  # 用修正后的动作 feature 形状覆盖保存时写坏的 32 维 schema。
+                "features": policy.config.output_features,  # 把 postprocess 的动作维度改回真实的 7 维。
+            }
+        },  # 完成后处理覆盖参数构造。
+    )  # 完成处理器流水线构造。
 
     robot.connect()  # 连接 UR 状态口、命令口、Pika 设备和相机。
     try:  # 进入 try/finally，确保后面无论成功失败都能断开机器人。
@@ -249,11 +273,8 @@ def main() -> int:  # 定义脚本主函数，并约定返回整数退出码。
             print("Camera display disabled because the environment is headless.", flush=True)  # 打印不显示窗口的原因。
 
         initialize_robot_pose(robot, camera_key, display_enabled)  # 在启动 policy 之前先让机器人进入固定 joint 姿态并张开夹爪。
-
-        action_features = hw_to_dataset_features(robot.action_features, "action")  # 把机器人动作 schema 转成 LeRobot dataset action schema。
-        obs_features = hw_to_dataset_features(robot.observation_features, "observation", use_video=False)  # 把机器人观测 schema 转成 LeRobot dataset observation schema。
-        dataset_features = {**action_features, **obs_features}  # 合并动作和观测 schema，形成完整 dataset feature 描述。
-
+        import time
+        time.sleep(2)
         print(f"Robot type: {robot.robot_type}", flush=True)  # 打印当前机器人类型，例如 ur_pika_joint。
         print(f"Policy expects image keys: {list(policy.config.image_features)}", flush=True)  # 打印当前 ckpt 期望的视觉输入 key。
         print(f"Robot action names: {dataset_features['action']['names']}", flush=True)  # 打印动作向量和具名动作之间的映射顺序。

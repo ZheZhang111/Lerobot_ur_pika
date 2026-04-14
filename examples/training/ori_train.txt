@@ -1,0 +1,20 @@
+cd /home/czy/code/robot/lerobot
+
+uv run lerobot-train \
+  --dataset.repo_id=local/ur7e_pika_joint_image_all \
+  --dataset.root=/home/czy/code/robot/lerobot/data/ur7e_pika/rigid_position/lerobot_joint_image_all \
+  --policy.path=/home/czy/code/robot/lerobot/ckpt/pi0_base \
+  --policy.push_to_hub=false \
+  --policy.device=cuda \
+  --policy.dtype=bfloat16 \
+  --policy.train_expert_only=true \
+  --policy.gradient_checkpointing=true \
+  --policy.compile_model=false \
+  --batch_size=1 \
+  --num_workers=2 \
+  --steps=20 \
+  --log_freq=1 \
+  --save_freq=20 \
+  --eval_freq=0 \
+  --output_dir=./outputs/pi0_ur7e_pika_smoke \
+  --job_name=pi0_ur7e_pika_smoke
