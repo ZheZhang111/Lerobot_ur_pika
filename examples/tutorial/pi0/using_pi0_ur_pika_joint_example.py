@@ -61,7 +61,7 @@ def parse_args() -> argparse.Namespace:  # 定义命令行参数解析函数。
     parser.add_argument("--model-id", default="lerobot/pi0_base")  # 指定模型来源，可以是 Hugging Face repo id 或本地目录。
     parser.add_argument("--ckpt-dir", type=Path, default=PROJECT_ROOT / "ckpt" / "pi0_base")  # 指定模型下载和本地读取目录。
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")  # 指定推理设备，默认优先使用 CUDA。
-    parser.add_argument("--dtype", choices=("float32", "bfloat16"), default="bfloat16")  # 指定 policy 权重加载精度，不传则按设备自动推断。
+    parser.add_argument("--dtype", choices=("float32", "bfloat16"), default="float32")  # 指定 policy 权重加载精度，不传则按设备自动推断。
     parser.add_argument("--robot-ip", default="192.168.1.15")  # 指定 UR 控制器 IP 地址。
     parser.add_argument("--gripper-port", default="/dev/ttyUSB0")  # 指定 Pika 夹爪串口；不传则允许运行时自动解析。
     parser.add_argument("--tokenizer-path", default=PROJECT_ROOT / "ckpt" /"paligemma_tokenizer")  # 指定本地 tokenizer 目录；不传则优先从 ckpt 子目录解析。

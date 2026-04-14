@@ -164,7 +164,7 @@ wandb/
 .dev/
 
 # Data folders
-data/
+/data/ur7e_pika/
 outputs/
 
 # Translations

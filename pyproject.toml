@@ -88,6 +88,8 @@ dependencies = [
     "wxpython>=4.2.5",
     "gooey>=1.0.8.1",
     "transformers>=5.3.0",
+    "peft>=0.18.1",
+    "matplotlib>=3.10.8",
 ]
 
 # Optional dependencies
