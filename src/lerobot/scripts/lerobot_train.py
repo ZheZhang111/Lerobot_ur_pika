@@ -14,9 +14,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import dataclasses
+import json
 import logging
+import shutil
 import time
 from contextlib import nullcontext
+from pathlib import Path
 from pprint import pformat
 from typing import Any
 
@@ -41,6 +44,7 @@ from lerobot.scripts.lerobot_eval import eval_policy_all
 from lerobot.utils.import_utils import register_third_party_plugins
 from lerobot.utils.logging_utils import AverageMeter, MetricsTracker
 from lerobot.utils.random_utils import set_seed
+from lerobot.utils.tensorboard_utils import TensorBoardLogger
 from lerobot.utils.train_utils import (
     get_step_checkpoint_dir,
     get_step_identifier,
@@ -54,6 +58,9 @@ from lerobot.utils.utils import (
     init_logging,
     inside_slurm,
 )
+
+BEST_CHECKPOINT_NAME = "best"
+BEST_CHECKPOINT_INFO_NAME = "best_checkpoint.json"
 
 
 def update_policy(
@@ -150,6 +157,75 @@ def update_policy(
     return train_metrics, output_dict
 
 
+def _get_best_checkpoint_dir(output_dir: Path) -> Path:
+    return output_dir / "checkpoints" / BEST_CHECKPOINT_NAME
+
+
+def _get_best_checkpoint_info_path(output_dir: Path) -> Path:
+    return _get_best_checkpoint_dir(output_dir) / "training_state" / BEST_CHECKPOINT_INFO_NAME
+
+
+def _load_existing_best_checkpoint(output_dir: Path) -> tuple[float, int | None]:
+    best_info_path = _get_best_checkpoint_info_path(output_dir)
+    if not best_info_path.is_file():
+        return float("inf"), None
+
+    try:
+        best_info = json.loads(best_info_path.read_text())
+        return float(best_info["best_loss"]), int(best_info["step"])
+    except (KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
+        logging.warning("Failed to parse existing best checkpoint metadata at %s: %s", best_info_path, exc)
+        return float("inf"), None
+
+
+def _remove_checkpoint_dir(checkpoint_dir: Path) -> None:
+    if checkpoint_dir.is_symlink() or checkpoint_dir.is_file():
+        checkpoint_dir.unlink()
+    elif checkpoint_dir.is_dir():
+        shutil.rmtree(checkpoint_dir)
+
+
+def _save_best_checkpoint(
+    step: int,
+    total_steps: int,
+    loss_value: float,
+    output_dir: Path,
+    cfg: TrainPipelineConfig,
+    policy: PreTrainedPolicy,
+    optimizer: Optimizer,
+    lr_scheduler,
+    preprocessor,
+    postprocessor,
+) -> None:
+    checkpoint_dir = _get_best_checkpoint_dir(output_dir)
+    _remove_checkpoint_dir(checkpoint_dir)
+    save_checkpoint(
+        checkpoint_dir=checkpoint_dir,
+        step=step,
+        cfg=cfg,
+        policy=policy,
+        optimizer=optimizer,
+        scheduler=lr_scheduler,
+        preprocessor=preprocessor,
+        postprocessor=postprocessor,
+    )
+    best_info_path = _get_best_checkpoint_info_path(output_dir)
+    best_info_path.parent.mkdir(parents=True, exist_ok=True)
+    best_info_path.write_text(
+        json.dumps(
+            {
+                "step": step,
+                "total_steps": total_steps,
+                "best_loss": loss_value,
+                "checkpoint_dir": str(checkpoint_dir),
+            },
+            indent=2,
+            ensure_ascii=True,
+        )
+        + "\n"
+    )
+
+
 @parser.wrap()
 def train(cfg: TrainPipelineConfig, accelerator: Accelerator | None = None):
     """
@@ -201,8 +277,14 @@ def train(cfg: TrainPipelineConfig, accelerator: Accelerator | None = None):
         wandb_logger = WandBLogger(cfg)
     else:
         wandb_logger = None
-        if is_main_process:
-            logging.info(colored("Logs will be saved locally.", "yellow", attrs=["bold"]))
+
+    if cfg.tensorboard.enable and is_main_process:
+        tensorboard_logger = TensorBoardLogger(cfg)
+    else:
+        tensorboard_logger = None
+
+    if is_main_process and wandb_logger is None and tensorboard_logger is None:
+        logging.info(colored("Logs will be saved locally.", "yellow", attrs=["bold"]))
 
     if cfg.seed is not None:
         set_seed(cfg.seed, accelerator=accelerator)
@@ -334,6 +416,12 @@ def train(cfg: TrainPipelineConfig, accelerator: Accelerator | None = None):
     if cfg.resume:
         step, optimizer, lr_scheduler = load_training_state(cfg.checkpoint_path, optimizer, lr_scheduler)
 
+    best_loss, best_step = (float("inf"), None)
+    if is_main_process:
+        best_loss, best_step = _load_existing_best_checkpoint(cfg.output_dir)
+        if best_step is not None:
+            logging.info("Loaded best checkpoint metadata: step=%s loss=%.6f", best_step, best_loss)
+
     num_learnable_params = sum(p.numel() for p in policy.parameters() if p.requires_grad)
     num_total_params = sum(p.numel() for p in policy.parameters())
 
@@ -449,40 +537,62 @@ def train(cfg: TrainPipelineConfig, accelerator: Accelerator | None = None):
 
         if is_log_step:
             logging.info(train_tracker)
+            train_log_dict = train_tracker.to_dict()
+            if output_dict:
+                train_log_dict.update(output_dict)
+            # Log RA-BC statistics if enabled
+            if rabc_weights is not None:
+                rabc_stats = rabc_weights.get_stats()
+                train_log_dict.update(
+                    {
+                        "rabc_delta_mean": rabc_stats["delta_mean"],
+                        "rabc_delta_std": rabc_stats["delta_std"],
+                        "rabc_num_frames": rabc_stats["num_frames"],
+                    }
+                )
             if wandb_logger:
-                wandb_log_dict = train_tracker.to_dict()
-                if output_dict:
-                    wandb_log_dict.update(output_dict)
-                # Log RA-BC statistics if enabled
-                if rabc_weights is not None:
-                    rabc_stats = rabc_weights.get_stats()
-                    wandb_log_dict.update(
-                        {
-                            "rabc_delta_mean": rabc_stats["delta_mean"],
-                            "rabc_delta_std": rabc_stats["delta_std"],
-                            "rabc_num_frames": rabc_stats["num_frames"],
-                        }
-                    )
-                wandb_logger.log_dict(wandb_log_dict, step)
+                wandb_logger.log_dict(train_log_dict, step)
+            if tensorboard_logger:
+                tensorboard_logger.log_dict(train_log_dict, step)
             train_tracker.reset_averages()
 
         if cfg.save_checkpoint and is_saving_step:
             if is_main_process:
                 logging.info(f"Checkpoint policy after step {step}")
+                unwrapped_policy = accelerator.unwrap_model(policy)
                 checkpoint_dir = get_step_checkpoint_dir(cfg.output_dir, cfg.steps, step)
                 save_checkpoint(
                     checkpoint_dir=checkpoint_dir,
                     step=step,
                     cfg=cfg,
-                    policy=accelerator.unwrap_model(policy),
+                    policy=unwrapped_policy,
                     optimizer=optimizer,
                     scheduler=lr_scheduler,
                     preprocessor=preprocessor,
                     postprocessor=postprocessor,
                 )
                 update_last_checkpoint(checkpoint_dir)
+                current_loss = train_tracker.loss.val
+                if current_loss < best_loss:
+                    best_loss = current_loss
+                    best_step = step
+                    _save_best_checkpoint(
+                        step=step,
+                        total_steps=cfg.steps,
+                        loss_value=current_loss,
+                        output_dir=cfg.output_dir,
+                        cfg=cfg,
+                        policy=unwrapped_policy,
+                        optimizer=optimizer,
+                        lr_scheduler=lr_scheduler,
+                        preprocessor=preprocessor,
+                        postprocessor=postprocessor,
+                    )
+                    logging.info("Updated best checkpoint at step %s with loss %.6f", best_step, best_loss)
                 if wandb_logger:
                     wandb_logger.log_policy(checkpoint_dir)
+                if tensorboard_logger:
+                    tensorboard_logger.log_policy(checkpoint_dir, step=step)
 
             accelerator.wait_for_everyone()
 
@@ -528,10 +638,14 @@ def train(cfg: TrainPipelineConfig, accelerator: Accelerator | None = None):
                 eval_tracker.eval_s = aggregated.pop("eval_s")
                 eval_tracker.avg_sum_reward = aggregated.pop("avg_sum_reward")
                 eval_tracker.pc_success = aggregated.pop("pc_success")
+                eval_log_dict = {**eval_tracker.to_dict(), **eval_info}
                 if wandb_logger:
-                    wandb_log_dict = {**eval_tracker.to_dict(), **eval_info}
-                    wandb_logger.log_dict(wandb_log_dict, step, mode="eval")
+                    wandb_logger.log_dict(eval_log_dict, step, mode="eval")
                     wandb_logger.log_video(eval_info["overall"]["video_paths"][0], step, mode="eval")
+                if tensorboard_logger:
+                    tensorboard_logger.log_dict(eval_log_dict, step, mode="eval")
+                    if eval_info["overall"]["video_paths"]:
+                        tensorboard_logger.log_video(eval_info["overall"]["video_paths"][0], step, mode="eval")
 
             accelerator.wait_for_everyone()
 
@@ -552,6 +666,8 @@ def train(cfg: TrainPipelineConfig, accelerator: Accelerator | None = None):
                 unwrapped_policy.push_model_to_hub(cfg)
             preprocessor.push_to_hub(cfg.policy.repo_id)
             postprocessor.push_to_hub(cfg.policy.repo_id)
+        if tensorboard_logger:
+            tensorboard_logger.close()
 
     # Properly clean up the distributed process group
     accelerator.wait_for_everyone()

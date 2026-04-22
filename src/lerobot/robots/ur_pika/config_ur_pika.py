@@ -75,6 +75,8 @@ class URPikaConfig(RobotConfig):
 
     joint_limits_rad: dict[str, tuple[float, float]] = field(default_factory=_default_joint_limits)
     joint_max_relative_target_rad: float | dict[str, float] | None = 0.35
+    # movej_acceleration: float = 2
+    # movej_velocity: float = 4
     movej_acceleration: float = 1.4
     movej_velocity: float = 1.05
 

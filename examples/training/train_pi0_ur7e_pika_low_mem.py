@@ -57,7 +57,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--dataset-root",
         type=Path,
-        default=PROJECT_ROOT / "data" / "ur7e_pika" / "rigid_position" / "lerobot_joint_image_all",
+        default=PROJECT_ROOT / "data" / "ur7e_pika" / "change_position" / "lerobot_10fps_joint",
         help="Local LeRobot dataset root.",
     )
     parser.add_argument(
@@ -94,9 +94,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--output-dir",
         type=Path,
-        default=PROJECT_ROOT / "outputs" / "pi0_ur7e_pika_low_mem",
+        default=PROJECT_ROOT / "outputs" / "pi0_ur7e_pika_low_mem_all",
     )
-    parser.add_argument("--job-name", default="pi0_ur7e_pika_low_mem")
+    parser.add_argument("--job-name", default="pi0_ur7e_pika_low_mem_all")
     parser.add_argument(
         "--tensorboard-dir",
         type=Path,
