@@ -96,6 +96,16 @@ class PikaCamera(Camera):
                 self.backend_camera = self.shared_device.get_realsense_camera(
                     self.config.realsense_serial_number
                 )
+                if self.backend_camera is None:
+                    raise ConnectionError(f"{self} failed to initialize the Pika RealSense backend.")
+                if not getattr(self.backend_camera, "is_connected", False):
+                    serial = getattr(self.backend_camera, "serial_number", "unknown")
+                    raise ConnectionError(
+                        f"{self} RealSense backend did not connect (serial={serial}, "
+                        f"{self.config.width}x{self.config.height}@{self.config.fps}). "
+                        "Check USB, run `rs-enumerate-devices -s`, and pass "
+                        "`--realsense-serial` / `PIKA_REALSENSE_SERIAL`."
+                    )
             else:
                 raise ValueError(f"Unsupported Pika camera source: {self.source}")
 

@@ -79,6 +79,15 @@ class URPikaConfig(RobotConfig):
     # movej_velocity: float = 4
     movej_acceleration: float = 1.4
     movej_velocity: float = 1.05
+    movej_t: float = 0.0
+
+    # servoj is the recommended interface for streaming joint control at 20 Hz.
+    # It eliminates the stop-start jitter that movej produces when commands arrive
+    # faster than the robot can complete each trajectory.
+    use_servoj: bool = True
+    servoj_t: float = 0.2           # >control_period_s acts as low-pass filter; prevents mechanical resonance
+    servoj_lookahead_time: float = 0.1   # smoothing horizon: 0.03–0.2 s
+    servoj_gain: float = 300        # position gain: 100–2000
 
     tcp_position_limits_m: dict[str, tuple[float, float]] | None = None
     tcp_rotation_limits_rad: dict[str, tuple[float, float]] | None = None

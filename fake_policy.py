@@ -29,7 +29,7 @@ PIKA_SDK_ROOT = Path("./third_party/pika_sdk")
 if str(PIKA_SDK_ROOT) not in sys.path:
     sys.path.insert(0, str(PIKA_SDK_ROOT))
 
-from pika.gripper import Gripper
+from pika.gripper import Gripper 
 
 UR7E_HOST = os.getenv("UR7E_HOST", "192.168.1.15")
 UR7E_COMMAND_PORT = int(os.getenv("UR7E_COMMAND_PORT", "30001"))

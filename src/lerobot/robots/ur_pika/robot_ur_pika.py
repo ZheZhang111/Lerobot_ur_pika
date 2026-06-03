@@ -32,7 +32,7 @@ from lerobot.utils.decorators import check_if_already_connected, check_if_not_co
 from ..robot import Robot
 from ..utils import ensure_safe_goal_position
 from .config_ur_pika import URPikaConfig, URPikaControlMode
-from .ur_socket import URStateReader, build_movej, build_movel, send_urscript
+from .ur_socket import URStateReader, build_movej, build_movel, build_servoj, send_urscript
 
 logger = logging.getLogger(__name__)
 
@@ -263,17 +263,27 @@ class URPika(Robot):
 
         if self.config.control_mode == URPikaControlMode.JOINT:
             arm_action = self._clip_joint_action(action)
-            urscript = build_movej(
-                joints_rad=[arm_action[key] for key in UR_JOINT_KEYS],
-                a=self.config.movej_acceleration,
-                v=self.config.movej_velocity,
-            )
+            if self.config.use_servoj:
+                urscript = build_servoj(
+                    joints_rad=[arm_action[key] for key in UR_JOINT_KEYS],
+                    t=self.config.servoj_t,
+                    lookahead_time=self.config.servoj_lookahead_time,
+                    gain=self.config.servoj_gain,
+                )
+            else:
+                urscript = build_movej(
+                    joints_rad=[arm_action[key] for key in UR_JOINT_KEYS],
+                    a=self.config.movej_acceleration,
+                    v=self.config.movej_velocity,
+                    t=self.config.movej_t,
+                )
         else:
             arm_action = self._clip_tcp_action(action)
             urscript = build_movel(
                 pose=[arm_action[key] for key in TCP_KEYS],
                 a=self.config.movel_acceleration,
                 v=self.config.movel_velocity,
+                t=0.05,
             )
 
         gripper_target_mm = self._clip_gripper_target(float(action[GRIPPER_KEY]))

@@ -59,6 +59,31 @@ def build_movel(pose: list[float], a: float = 1.2, v: float = 0.25, t: float = 0
     return f"movel(p[{_format_vector(pose)}], a={a}, v={v}, t={t}, r={r})"
 
 
+def build_servoj(
+    joints_rad: list[float],
+    t: float = 0.05,
+    lookahead_time: float = 0.1,
+    gain: float = 300,
+) -> str:
+    """Build a servoj URScript command for streaming joint-position control.
+
+    servoj is designed for high-frequency position streaming (20-500 Hz). Unlike movej,
+    it never comes to a full stop between commands, eliminating the stop-start jitter
+    that movej produces at 20 Hz. The robot smoothly interpolates between successive
+    targets using the lookahead window.
+
+    Args:
+        joints_rad: Target joint angles in radians [j1..j6].
+        t: Time step between commands (seconds). Should match the control-loop period,
+            e.g. 0.05 for 20 Hz.
+        lookahead_time: Smoothing horizon (0.03–0.2 s). Larger values give smoother but
+            slower response. 0.1 s (2 steps at 20 Hz) is a good starting point.
+        gain: Proportional position gain (100–2000). Higher values track faster but may
+            overshoot. 300 is safe for most payloads.
+    """
+    return f"servoj([{_format_vector(joints_rad)}], t={t}, lookahead_time={lookahead_time}, gain={gain})"
+
+
 def send_urscript(script: str, host: str, port: int, timeout: float = 2.0) -> None:
     if not script.endswith("\n"):
         script += "\n"
