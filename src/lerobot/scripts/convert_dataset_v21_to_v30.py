@@ -92,6 +92,14 @@ from lerobot.utils.utils import init_logging
 V21 = "v2.1"
 V30 = "v3.0"
 
+def _parse_episode_index(path: Path) -> int:
+    """Extract episode index from `episode_XXXXXX.*` filename."""
+    stem = path.stem
+    if not stem.startswith("episode_"):
+        raise ValueError(f"Unexpected legacy episode filename format: {path.name}")
+    return int(stem.split("_")[-1])
+
+
 """
 -------------------------
 OLD
@@ -217,7 +225,8 @@ def convert_data(root: Path, new_root: Path, data_file_size_in_mb: int):
 
     logging.info(f"Converting data files from {len(ep_paths)} episodes")
 
-    for ep_idx, ep_path in enumerate(tqdm.tqdm(ep_paths, desc="convert data files")):
+    for ep_path in tqdm.tqdm(ep_paths, desc="convert data files"):
+        ep_idx = _parse_episode_index(ep_path)
         ep_size_in_mb = get_parquet_file_size_in_mb(ep_path)
         ep_num_frames = get_parquet_num_frames(ep_path)
 
@@ -291,7 +300,6 @@ def convert_videos(root: Path, new_root: Path, video_file_size_in_mb: int):
     for ep_idx in tqdm.tqdm(range(num_episodes), desc="convert videos"):
         # Sanity check
         ep_ids = [eps_metadata_per_cam[cam_idx][ep_idx]["episode_index"] for cam_idx in range(num_cameras)]
-        ep_ids += [ep_idx]
         if len(set(ep_ids)) != 1:
             raise ValueError(f"All episode indices need to match ({ep_ids}).")
 
@@ -341,9 +349,11 @@ def convert_videos_of_camera(root: Path, new_root: Path, video_key: str, video_f
             duration_in_s = 0.0
             paths_to_cat = []
 
+        episode_index = _parse_episode_index(ep_path)
+
         # Add current episode metadata
         ep_metadata = {
-            "episode_index": ep_idx,
+            "episode_index": episode_index,
             f"videos/{video_key}/chunk_index": chunk_idx,  # Will be updated when file is saved
             f"videos/{video_key}/file_index": file_idx,  # Will be updated when file is saved
             f"videos/{video_key}/from_timestamp": duration_in_s,
@@ -377,28 +387,26 @@ def convert_videos_of_camera(root: Path, new_root: Path, video_key: str, video_f
 def generate_episode_metadata_dict(
     episodes_legacy_metadata, episodes_metadata, episodes_stats, episodes_videos=None
 ):
-    num_episodes = len(episodes_metadata)
-    episodes_legacy_metadata_vals = list(episodes_legacy_metadata.values())
-    episodes_stats_vals = list(episodes_stats.values())
-    episodes_stats_keys = list(episodes_stats.keys())
+    episodes_by_idx = {ep["episode_index"]: ep for ep in episodes_metadata}
+    episodes_videos_by_idx = (
+        {ep["episode_index"]: ep for ep in episodes_videos}
+        if episodes_videos is not None
+        else {}
+    )
 
-    for i in range(num_episodes):
-        ep_legacy_metadata = episodes_legacy_metadata_vals[i]
-        ep_metadata = episodes_metadata[i]
-        ep_stats = episodes_stats_vals[i]
+    common_indices = sorted(
+        set(episodes_legacy_metadata.keys()) & set(episodes_stats.keys()) & set(episodes_by_idx.keys())
+    )
 
-        ep_ids_set = {
-            ep_legacy_metadata["episode_index"],
-            ep_metadata["episode_index"],
-            episodes_stats_keys[i],
-        }
+    for ep_idx in common_indices:
+        ep_legacy_metadata = episodes_legacy_metadata[ep_idx]
+        ep_metadata = episodes_by_idx[ep_idx]
+        ep_stats = episodes_stats[ep_idx]
+        ep_video = episodes_videos_by_idx.get(ep_idx, {})
 
-        if episodes_videos is None:
-            ep_video = {}
-        else:
-            ep_video = episodes_videos[i]
+        ep_ids_set = {ep_legacy_metadata["episode_index"], ep_metadata["episode_index"], ep_idx}
+        if ep_video:
             ep_ids_set.add(ep_video["episode_index"])
-
         if len(ep_ids_set) != 1:
             raise ValueError(f"Number of episodes is not the same ({ep_ids_set}).")
 
