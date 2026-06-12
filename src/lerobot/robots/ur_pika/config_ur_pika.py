@@ -95,6 +95,13 @@ class URPikaConfig(RobotConfig):
     movel_acceleration: float = 1.2
     movel_velocity: float = 0.25
 
+    # servol: TCP 模式流式伺服 (get_inverse_kin → servoj), 消除 movel 高频急停急起.
+    # 与关节 servoj 对称; 用 use_servol=False 可退回 movel 调试.
+    use_servol: bool = True
+    servol_t: float = 0.08           # = 控制周期 (12.5 Hz → 0.08; 若改周期此处同步)
+    servol_lookahead_time: float = 0.1   # 平滑窗口 0.03–0.2 s
+    servol_gain: float = 300         # 位置增益 100–2000; 还嫌冲可降到 200
+
     gripper_min_mm: float = 0.0
     gripper_max_mm: float = 90.0
     gripper_max_relative_target_mm: float | None = 10.0

@@ -84,6 +84,31 @@ def build_servoj(
     return f"servoj([{_format_vector(joints_rad)}], t={t}, lookahead_time={lookahead_time}, gain={gain})"
 
 
+def build_servol(
+    pose: list[float],
+    t: float = 0.08,
+    lookahead_time: float = 0.1,
+    gain: float = 300,
+) -> str:
+    """Cartesian streaming-servo via IK → servoj.
+
+    URScript 没有在所有固件版本可靠工作的原生 servoL，所以用
+    get_inverse_kin(pose) 把目标 TCP 位姿转成关节角再用 servoj 流式发送。
+    get_inverse_kin 以当前关节角为种子，始终留在当前 IK 分支、不会跳变。
+    与关节 servoj 一样，两点间不停 —— 消除 movel 在高频下的关节急停急起。
+
+    Args:
+        pose: 目标 TCP 位姿 [x, y, z, rx, ry, rz] (m, 旋转向量 rad).
+        t: 时间步 (s), 与控制周期一致 (12.5 Hz → 0.08).
+        lookahead_time: 平滑窗口 0.03–0.2 s, 越大越平滑、滞后越多.
+        gain: 位置增益 100–2000, 越小越柔、关节加速度越低.
+    """
+    return (
+        f"servoj(get_inverse_kin(p[{_format_vector(pose)}]), "
+        f"t={t}, lookahead_time={lookahead_time}, gain={gain})"
+    )
+
+
 def send_urscript(script: str, host: str, port: int, timeout: float = 2.0) -> None:
     if not script.endswith("\n"):
         script += "\n"

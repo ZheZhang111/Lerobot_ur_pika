@@ -115,3 +115,8 @@ class PeftConfig:
     # the rank used for the adapter. In general a higher rank means more trainable parameters and closer to full
     # fine-tuning.
     r: int = 16
+
+    # LoRA scaling factor. Effective LoRA update scale = lora_alpha / r.
+    # Setting lora_alpha == r gives scale=1.0 (standard). PEFT default is 8 which
+    # gives scale=8/r (very small when r=64). Set to None to use PEFT's own default.
+    lora_alpha: int | None = None

@@ -7,8 +7,10 @@ import glob
 import os
 import sys
 import time
+from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
+from threading import Event, Lock, Thread
 
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
 SRC_ROOT = PROJECT_ROOT / "src"
@@ -68,11 +70,39 @@ CAMERA_WINDOW_NAME = "UR Pika Wrist Camera (Sent To SmolVLA)"
 CAMERA_FRAME_TIMEOUT_MS = 1000
 DEFAULT_REALSENSE_SERIAL = "315122271368"
 
+# ── RTC (异步推理) ──────────────────────────────────────────────────────────────
+# 当 action buffer 中剩余步数 ≤ 此阈值时, 推理线程开始下一轮 predict_action_chunk.
+# 设为 chunk_size // 2 (即 25) 可保证推理线程在当前 chunk 执行完前就填好下一批.
+DEFAULT_RTC_PREFILL_THRESHOLD = 25
+
 
 @dataclass(frozen=True)
 class InitTargets:
     joint_target_rad: dict[str, float]
     gripper_target_mm: float
+
+
+class _ActionBuffer:
+    """Thread-safe single-consumer / single-producer deque for RTC.
+
+    推理线程写入 (extend), 执行线程读取 (popleft).
+    """
+
+    def __init__(self) -> None:
+        self._deque: deque = deque()
+        self._lock = Lock()
+
+    def extend(self, actions: list) -> None:
+        with self._lock:
+            self._deque.extend(actions)
+
+    def popleft(self):
+        with self._lock:
+            return self._deque.popleft() if self._deque else None
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._deque)
 
 
 def resolve_init_targets(
@@ -199,6 +229,31 @@ def parse_args() -> argparse.Namespace:
         "--calibration-dir",
         type=Path,
         default=PROJECT_ROOT / "calibration" / "ur_pika",
+    )
+    parser.add_argument(
+        "--rtc",
+        dest="rtc",
+        action="store_true",
+        default=True,
+        help=(
+            "Enable RTC dual-thread mode: 推理线程后台持续生成 action chunk, "
+            "执行线程以固定 fps 从 buffer 取 action 发给机器人 (默认开启)."
+        ),
+    )
+    parser.add_argument(
+        "--no-rtc",
+        dest="rtc",
+        action="store_false",
+        help="Disable RTC; use single-threaded select_action (每次推理阻塞控制循环).",
+    )
+    parser.add_argument(
+        "--rtc-threshold",
+        type=int,
+        default=DEFAULT_RTC_PREFILL_THRESHOLD,
+        help=(
+            "RTC: 当 buffer 中剩余 action 数 ≤ 此值时触发下一轮推理. "
+            f"默认 {DEFAULT_RTC_PREFILL_THRESHOLD} (≈ chunk_size / 2)."
+        ),
     )
     return parser.parse_args()
 
@@ -445,6 +500,80 @@ def make_processors(
         )
 
 
+def _inference_loop(
+    policy: torch.nn.Module,
+    preprocess,
+    postprocess,
+    robot,
+    robot_lock: Lock,
+    camera_key: str,
+    task_description: str,
+    robot_type: str,
+    dataset_metadata,
+    device: torch.device,
+    action_buffer: _ActionBuffer,
+    latest_frame: list,
+    shutdown_event: Event,
+    prefill_threshold: int,
+    n_action_steps: int,
+) -> None:
+    """推理线程: 持续检查 buffer, 不足时调用 predict_action_chunk 补充.
+
+    该线程在 predict_action_chunk (~150 ms) 期间不持有 robot_lock,
+    因此执行线程可以无阻塞地连续发送 action.
+
+    latest_frame 是一个单元素 list, 用于在推理线程和主线程之间共享最新摄像头图像.
+    """
+    try:
+        print("[RTC-INFER] 推理线程已启动.", flush=True)
+        while not shutdown_event.is_set():
+            if len(action_buffer) <= prefill_threshold:
+                # ① 加锁: 读取机器人状态 + 摄像头帧 (很快, 毫秒级)
+                with robot_lock:
+                    observation = robot.get_observation()
+                    frame = robot.cameras[camera_key].async_read(timeout_ms=CAMERA_FRAME_TIMEOUT_MS)
+                observation[camera_key] = frame
+                latest_frame[0] = frame  # 供主线程显示
+
+                # ② 构建推理帧 (无锁, CPU/GPU 操作)
+                obs_frame = build_inference_frame(
+                    observation=observation,
+                    ds_features=dataset_metadata.features,
+                    device=device,
+                    task=task_description,
+                    robot_type=robot_type,
+                )
+                model_input = preprocess(obs_frame)
+
+                # ③ 推理 (~150 ms, 无锁, 不阻塞执行线程)
+                t0 = time.perf_counter()
+                with torch.inference_mode():
+                    actions = policy.predict_action_chunk(model_input)  # (1, chunk_size, action_dim)
+                infer_ms = (time.perf_counter() - t0) * 1000
+
+                # ④ 后处理整个 chunk
+                actions_post = postprocess(actions)  # (1, chunk_size, action_dim)
+                actions_post = actions_post.squeeze(0)  # (chunk_size, action_dim)
+
+                # ⑤ 将单步 action 逐一压入 buffer
+                steps_to_add = min(n_action_steps, actions_post.shape[0])
+                action_buffer.extend([actions_post[i] for i in range(steps_to_add)])
+
+                print(
+                    f"[RTC-INFER] chunk 推理完成: {infer_ms:.0f} ms | "
+                    f"写入 {steps_to_add} 步 | buffer 现有 {len(action_buffer)} 步",
+                    flush=True,
+                )
+            else:
+                # buffer 充足, 休眠 5 ms 避免忙等待
+                time.sleep(0.005)
+    except Exception as exc:
+        import traceback as _tb
+        print(f"[RTC-INFER] 致命错误: {exc}", flush=True)
+        _tb.print_exc()
+        shutdown_event.set()
+
+
 def main() -> int:
     args = parse_args()
     device = torch.device(args.device)
@@ -537,79 +666,205 @@ def main() -> int:
         )
         _t0 = time.perf_counter()
         with torch.inference_mode():
-            _ = policy.select_action(preprocess(_warmup_obs_frame))
+            # predict_action_chunk works in both RTC and non-RTC mode; select_action
+            # asserts rtc_config is None so we use predict_action_chunk for warmup.
+            _ = policy.predict_action_chunk(preprocess(_warmup_obs_frame))
         _infer_ms = (time.perf_counter() - _t0) * 1000
-        print(f"Warm-up inference latency: {_infer_ms:.1f} ms", flush=True)
-        if _infer_ms > args.control_period_s * 1000:
+        print(f"Warm-up inference latency (one full chunk): {_infer_ms:.1f} ms", flush=True)
+        if args.rtc:
+            print(
+                f"  [RTC] 每 {args.n_action_steps} 步触发一次推理 (~{_infer_ms:.0f} ms). "
+                f"推理线程将在 buffer ≤ {args.rtc_threshold} 步时开始下一轮.",
+                flush=True,
+            )
+        elif _infer_ms > args.control_period_s * 1000:
             print(
                 f"[WARNING] Inference ({_infer_ms:.1f} ms) > control period "
                 f"({args.control_period_s * 1000:.0f} ms). "
                 f"Effective Hz will be ~{1000 / _infer_ms:.1f} Hz on re-inference steps. "
-                "Consider larger --n-action-steps or larger --control-period-s.",
+                "Consider --rtc (default) or larger --n-action-steps.",
                 flush=True,
             )
         policy.reset()
         time.sleep(1.0)
         policy.reset()
 
-        prev_applied_state: dict[str, float] | None = None
-
-        for step in range(args.steps):
-            loop_start = time.perf_counter()
-            observation = robot.get_observation()
-            camera_frame = attach_fresh_camera_frame(robot, observation, camera_key)
-            show_camera_frame(camera_frame, display_enabled)
-
-            # Actual movement since last step: current obs minus last applied command.
-            # Reveals whether the robot physically tracked the commanded target.
-            actual_delta: dict[str, float] | None = None
-            if prev_applied_state is not None:
-                actual_delta = {
-                    key: float(observation[key]) - prev_applied_state[key]
-                    for key in [*JOINT_KEYS, GRIPPER_KEY]
-                }
-
-            obs_frame = build_inference_frame(
-                observation=observation,
-                ds_features=dataset_metadata.features,
-                device=device,
-                task=task_description,
-                robot_type=robot_type,
-            )
-
-            missing_image_keys = [key for key in policy.config.image_features if key not in obs_frame]
-            if missing_image_keys:
-                raise ValueError(
-                    f"Missing image inputs required by SmolVLA: {missing_image_keys}. "
-                    f"Available inputs: {list(obs_frame)}"
-                )
-
+        if args.rtc:
+            # ═══════════════════════════════════════════════════════════════
+            # 模式 B: RTC 双线程异步推理
+            # ───────────────────────────────────────────────────────────────
+            # 推理线程: 后台调用 predict_action_chunk (~150 ms), 写入 buffer
+            # 执行线程(主线程): 以固定 fps 从 buffer pop action, 发送机器人
+            # ═══════════════════════════════════════════════════════════════
             print(
-                f"\nStep {step + 1} camera sent to SmolVLA: {describe_camera_frame(camera_frame)}",
+                f"\n[RTC] 启动双线程模式 | 预填充阈值={args.rtc_threshold} 步",
                 flush=True,
             )
-            model_input = preprocess(obs_frame)
 
-            with torch.inference_mode():
-                action = policy.select_action(model_input)
+            action_buffer = _ActionBuffer()
+            robot_lock = Lock()
+            shutdown_event = Event()
+            latest_frame: list = [None]  # 推理线程写入最新摄像头帧供主线程显示
 
-            action = postprocess(action)
-            robot_action = make_robot_action(action, dataset_metadata.features)
-            applied_action = robot.send_action(robot_action)
+            infer_thread = Thread(
+                target=_inference_loop,
+                args=(
+                    policy,
+                    preprocess,
+                    postprocess,
+                    robot,
+                    robot_lock,
+                    camera_key,
+                    task_description,
+                    robot_type,
+                    dataset_metadata,
+                    device,
+                    action_buffer,
+                    latest_frame,
+                    shutdown_event,
+                    args.rtc_threshold,
+                    args.n_action_steps,
+                ),
+                daemon=True,
+                name="SmolVLA-Infer",
+            )
+            infer_thread.start()
 
-            current_state = {key: float(observation[key]) for key in JOINT_KEYS}
-            current_state[GRIPPER_KEY] = float(observation[GRIPPER_KEY])
-            predicted_state = {key: float(robot_action[key]) for key in [*JOINT_KEYS, GRIPPER_KEY]}
-            applied_state = {key: float(applied_action[key]) for key in [*JOINT_KEYS, GRIPPER_KEY]}
-            prev_applied_state = applied_state
+            # 等待 buffer 预填充完成, 最多等 10 s
+            print("[RTC] 等待推理线程预填充 buffer...", flush=True)
+            prefill_deadline = time.monotonic() + 10.0
+            while len(action_buffer) == 0 and time.monotonic() < prefill_deadline:
+                if shutdown_event.is_set():
+                    raise RuntimeError("推理线程启动时发生错误, 请查看上方日志.")
+                time.sleep(0.05)
+            print(f"[RTC] buffer 预填充完毕, 共 {len(action_buffer)} 步. 开始执行.", flush=True)
 
-            elapsed_ms = (time.perf_counter() - loop_start) * 1000
-            print(f"  [STEP TIME] elapsed={elapsed_ms:.0f} ms  (servoj_t={args.control_period_s} s, clip={DEPLOY_JOINT_MAX_RELATIVE_TARGET_RAD} rad)", flush=True)
-            print_state_transition(step + 1, current_state, predicted_state, applied_state, actual_delta)
+            prev_applied_state: dict[str, float] | None = None
 
-            remaining_sleep = args.control_period_s - (time.perf_counter() - loop_start)
-            if remaining_sleep > 0:
-                time.sleep(remaining_sleep)
+            try:
+                for step in range(args.steps):
+                    if shutdown_event.is_set():
+                        print("[RTC] 推理线程报错, 终止执行.", flush=True)
+                        break
+
+                    loop_start = time.perf_counter()
+
+                    # 显示推理线程拍摄的最新摄像头帧
+                    if display_enabled and latest_frame[0] is not None:
+                        show_camera_frame(latest_frame[0], display_enabled)
+
+                    # 读取当前机器人状态 (用于 delta 日志, 不阻塞发送)
+                    with robot_lock:
+                        observation = robot.get_observation()
+
+                    actual_delta: dict[str, float] | None = None
+                    if prev_applied_state is not None:
+                        actual_delta = {
+                            key: float(observation[key]) - prev_applied_state[key]
+                            for key in [*JOINT_KEYS, GRIPPER_KEY]
+                        }
+
+                    # 从 buffer 取下一步 action
+                    action_tensor = action_buffer.popleft()
+                    if action_tensor is None:
+                        print(
+                            f"  [RTC-WARN] Step {step + 1}: buffer 为空! "
+                            "推理跟不上执行速度, 请降低 --control-period-s 或减小 --n-action-steps.",
+                            flush=True,
+                        )
+                        remaining_sleep = args.control_period_s - (time.perf_counter() - loop_start)
+                        if remaining_sleep > 0:
+                            time.sleep(remaining_sleep)
+                        continue
+
+                    robot_action = make_robot_action(action_tensor, dataset_metadata.features)
+                    with robot_lock:
+                        applied_action = robot.send_action(robot_action)
+
+                    current_state = {key: float(observation[key]) for key in JOINT_KEYS}
+                    current_state[GRIPPER_KEY] = float(observation[GRIPPER_KEY])
+                    predicted_state = {key: float(robot_action[key]) for key in [*JOINT_KEYS, GRIPPER_KEY]}
+                    applied_state = {key: float(applied_action[key]) for key in [*JOINT_KEYS, GRIPPER_KEY]}
+                    prev_applied_state = applied_state
+
+                    elapsed_ms = (time.perf_counter() - loop_start) * 1000
+                    print(
+                        f"  [RTC-EXEC] Step {step + 1} | buf={len(action_buffer)} "
+                        f"| elapsed={elapsed_ms:.0f} ms",
+                        flush=True,
+                    )
+                    print_state_transition(step + 1, current_state, predicted_state, applied_state, actual_delta)
+
+                    remaining_sleep = args.control_period_s - (time.perf_counter() - loop_start)
+                    if remaining_sleep > 0:
+                        time.sleep(remaining_sleep)
+            finally:
+                shutdown_event.set()
+                infer_thread.join(timeout=5.0)
+
+        else:
+            # ═══════════════════════════════════════════════════════════════
+            # 模式 A: 单线程 select_action (原始行为, --no-rtc)
+            # 每隔 chunk_size 步会阻塞 ~150 ms 等待推理完成.
+            # ═══════════════════════════════════════════════════════════════
+            print("\n[NO-RTC] 使用单线程 select_action 模式.", flush=True)
+
+            prev_applied_state: dict[str, float] | None = None
+
+            for step in range(args.steps):
+                loop_start = time.perf_counter()
+                observation = robot.get_observation()
+                camera_frame = attach_fresh_camera_frame(robot, observation, camera_key)
+                show_camera_frame(camera_frame, display_enabled)
+
+                actual_delta: dict[str, float] | None = None
+                if prev_applied_state is not None:
+                    actual_delta = {
+                        key: float(observation[key]) - prev_applied_state[key]
+                        for key in [*JOINT_KEYS, GRIPPER_KEY]
+                    }
+
+                obs_frame = build_inference_frame(
+                    observation=observation,
+                    ds_features=dataset_metadata.features,
+                    device=device,
+                    task=task_description,
+                    robot_type=robot_type,
+                )
+
+                missing_image_keys = [key for key in policy.config.image_features if key not in obs_frame]
+                if missing_image_keys:
+                    raise ValueError(
+                        f"Missing image inputs required by SmolVLA: {missing_image_keys}. "
+                        f"Available inputs: {list(obs_frame)}"
+                    )
+
+                print(
+                    f"\nStep {step + 1} camera sent to SmolVLA: {describe_camera_frame(camera_frame)}",
+                    flush=True,
+                )
+                model_input = preprocess(obs_frame)
+
+                with torch.inference_mode():
+                    action = policy.select_action(model_input)
+
+                action = postprocess(action)
+                robot_action = make_robot_action(action, dataset_metadata.features)
+                applied_action = robot.send_action(robot_action)
+
+                current_state = {key: float(observation[key]) for key in JOINT_KEYS}
+                current_state[GRIPPER_KEY] = float(observation[GRIPPER_KEY])
+                predicted_state = {key: float(robot_action[key]) for key in [*JOINT_KEYS, GRIPPER_KEY]}
+                applied_state = {key: float(applied_action[key]) for key in [*JOINT_KEYS, GRIPPER_KEY]}
+                prev_applied_state = applied_state
+
+                elapsed_ms = (time.perf_counter() - loop_start) * 1000
+                print(f"  [STEP TIME] elapsed={elapsed_ms:.0f} ms  (servoj_t={args.control_period_s} s, clip={DEPLOY_JOINT_MAX_RELATIVE_TARGET_RAD} rad)", flush=True)
+                print_state_transition(step + 1, current_state, predicted_state, applied_state, actual_delta)
+
+                remaining_sleep = args.control_period_s - (time.perf_counter() - loop_start)
+                if remaining_sleep > 0:
+                    time.sleep(remaining_sleep)
 
         print("\nPolicy rollout finished.", flush=True)
         return 0
