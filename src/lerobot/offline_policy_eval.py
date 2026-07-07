@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
-"""Offline SmolVLA validation on recorded training data.
+"""Offline policy validation on recorded training data.
 
 Feeds **dataset** observations through the trained policy (preprocess → infer →
 postprocess) and compares raw predicted actions to ground-truth labels.
+
+Supports SmolVLA and ACT checkpoints saved under ``outputs/.../pretrained_model``.
 
 No robot, EMA, clamp, merge, IK, or tcp↔ee conversion — isolates
 "did the model learn?" from "is deployment corrupting it?".
@@ -13,6 +15,15 @@ Usage (from repo root):
         --dataset-repo-id local/pika_ur7e_grasp_bottle \\
         --dataset-root data/pika_ur7e_grasp_bottle \\
         --policy-path outputs/smolvla_ur7e_grasp_bottle_lora_v2/checkpoints/last/pretrained_model \\
+        --episodes 0 1 2 \\
+        --max-frames 400 \\
+        --device cuda
+
+    python src/lerobot/offline_policy_eval.py \\
+        --dataset-repo-id local/pika_handheld_grasp_bottle \\
+        --dataset-root data/pika_handheld_grasp_bottle \\
+        --policy-path outputs/act_pika_handheld_grasp_bottle_s6/checkpoints/best/pretrained_model \\
+        --robot-type pika_gripper \\
         --episodes 0 1 2 \\
         --max-frames 400 \\
         --device cuda
@@ -50,6 +61,7 @@ from scipy.spatial.transform import Rotation
 from lerobot.configs.policies import PreTrainedConfig
 from lerobot.datasets.dataset_metadata import LeRobotDatasetMetadata
 from lerobot.datasets.lerobot_dataset import LeRobotDataset
+from lerobot.policies.act.configuration_act import ACTConfig
 from lerobot.policies.factory import make_policy, make_pre_post_processors
 from lerobot.policies.smolvla.configuration_smolvla import SmolVLAConfig
 
@@ -71,8 +83,25 @@ TRAIN_POS_STEP_MM = (1.0, 5.0, 10.0)   # mean, p95, max
 TRAIN_ROT_STEP_DEG = (0.27, 0.78, 2.08)
 
 
+def resolve_policy_path(policy_path: Path) -> Path:
+    """Resolve local checkpoint dir; fail clearly instead of hitting the HF Hub."""
+    resolved = policy_path.expanduser()
+    if not resolved.is_absolute():
+        resolved = (_REPO_ROOT / resolved).resolve()
+    else:
+        resolved = resolved.resolve()
+
+    if not resolved.is_dir():
+        raise FileNotFoundError(
+            f"Policy directory not found: {resolved}\n"
+            "Pass a local path to a checkpoint folder that contains config.json, e.g.\n"
+            "  outputs/act_pika_handheld_grasp_bottle_s6/checkpoints/best/pretrained_model"
+        )
+    return resolved
+
+
 def parse_args() -> argparse.Namespace:
-    p = argparse.ArgumentParser(description="Offline SmolVLA vs dataset ground truth.")
+    p = argparse.ArgumentParser(description="Offline policy vs dataset ground truth (SmolVLA / ACT).")
     p.add_argument("--dataset-repo-id", default=DEFAULT_DATASET_REPO_ID)
     p.add_argument("--dataset-root", type=Path, default=Path(DEFAULT_DATASET_ROOT))
     p.add_argument("--policy-path", type=Path, default=Path(DEFAULT_POLICY_PATH))
@@ -85,6 +114,12 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Use select_action() with internal queue (deployment-faithful). "
         "Default: predict_action_chunk each step, index 0.",
+    )
+    p.add_argument(
+        "--tolerance-s",
+        type=float,
+        default=0.01,
+        help="Video frame timestamp tolerance when loading dataset items (match training).",
     )
     p.add_argument(
         "--output",
@@ -135,28 +170,39 @@ def load_policy_and_processors(
     dataset_metadata: LeRobotDatasetMetadata,
     device: torch.device,
 ):
-    policy_path = policy_path.resolve()
+    policy_path = resolve_policy_path(policy_path)
     config = PreTrainedConfig.from_pretrained(
         str(policy_path),
         cli_overrides=[f"--device={device}"],
     )
-    if not isinstance(config, SmolVLAConfig):
-        raise TypeError(f"Expected SmolVLAConfig, got {type(config).__name__}")
+    if not isinstance(config, (SmolVLAConfig, ACTConfig)):
+        raise TypeError(
+            f"Unsupported policy config {type(config).__name__}. "
+            "Only SmolVLA and ACT are supported by offline_policy_eval."
+        )
     config.pretrained_path = policy_path
 
     policy = make_policy(config, ds_meta=dataset_metadata)
-    if hasattr(policy, "base_model") and hasattr(policy.base_model, "predict_action_chunk"):
+    if isinstance(config, SmolVLAConfig) and hasattr(policy, "base_model") and hasattr(
+        policy.base_model, "predict_action_chunk"
+    ):
         inference_policy = policy.base_model
     else:
         inference_policy = policy
     inference_policy.to(device)
     inference_policy.eval()
 
-    preprocess, postprocess = make_pre_post_processors(
-        policy_cfg=config,
-        pretrained_path=str(policy_path),
-        preprocessor_overrides={"device_processor": {"device": str(device)}},
-    )
+    try:
+        preprocess, postprocess = make_pre_post_processors(
+            policy_cfg=config,
+            pretrained_path=str(policy_path),
+            preprocessor_overrides={"device_processor": {"device": str(device)}},
+        )
+    except FileNotFoundError:
+        preprocess, postprocess = make_pre_post_processors(
+            policy_cfg=config,
+            dataset_stats=dataset_metadata.stats,
+        )
     return inference_policy, preprocess, postprocess, config
 
 
@@ -245,14 +291,16 @@ def main() -> None:
     print(f"Inference: {'predict_action_chunk[0]' if fresh_chunk else 'select_action()'}")
     print(f"Device: {device}\n")
 
-    policy, preprocess, postprocess, _cfg = load_policy_and_processors(
+    policy, preprocess, postprocess, cfg = load_policy_and_processors(
         args.policy_path, meta, device
     )
+    print(f"Policy type: {cfg.type}\n")
 
     ds = LeRobotDataset(
         args.dataset_repo_id,
         root=args.dataset_root,
         episodes=args.episodes,
+        tolerance_s=args.tolerance_s,
     )
     verify_action_is_next_state(ds, args.episodes)
 

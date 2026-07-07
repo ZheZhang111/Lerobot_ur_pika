@@ -1,0 +1,4 @@
+数据集 30 Hz；UR SmolVLA 常用 20 Hz / 12.5 Hz → 步长、平滑、servol 都要重配，否则抖或滞后。
+
+逐步运动偏激进（VLA 更明显）
+chunk 一次预测多步，单步位移常大于演示 → 上机需限幅/平滑/RTC，否则 protective stop 或 pred≠applied 长期脱节。
